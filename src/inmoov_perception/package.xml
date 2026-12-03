@@ -6,7 +6,6 @@
   <maintainer email="pablo@example.com">Pablo</maintainer>
   <license>Apache-2.0</license>
 
-  <buildtool_depend>ament_python</buildtool_depend>
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
@@ -15,4 +14,8 @@
   <exec_depend>opencv-python</exec_depend>
   <exec_depend>ultralytics</exec_depend>
   <exec_depend>requests</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
 </package>
