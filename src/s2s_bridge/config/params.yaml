@@ -21,5 +21,5 @@ s2s_viseme_bridge:
 
     # Vision tool calling (OpenAI Realtime function_call events)
     tools_enabled: true
-    inject_session_tools: true
+    inject_session_tools: false
     inject_vision_instructions: false
