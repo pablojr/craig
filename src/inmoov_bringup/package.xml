@@ -21,6 +21,8 @@
   <depend>robot_state_publisher</depend>
   <depend>rviz2</depend>
   <depend>python_qt_binding</depend>
+  <exec_depend>inmoov_perception</exec_depend>
+  <exec_depend>s2s_bridge</exec_depend>
   <!-- <depend>micro_ros_agent</depend> -->
 
   <export>
