@@ -1,15 +1,15 @@
-"""InMoov perception node
+"""InMoov perception node.
 
 - Subscribes to the webcam image (`/camera/image_raw`).
 - Runs YOLO11n on CPU to track a target class.
 - Publishes a normalized target pose on `/inmoov/head_target` (geometry_msgs/Point).
-- Exposes a ROS string topic `/inmoov/vision_query` for free‑form visual questions.
-- Sends the latest frame to the VLM (Ollama qwen2.5vl:7b) and publishes the concise answer on `/inmoov/vision_result`.
-
-The node is fully self‑contained; adjust `VM1_OLLAMA_URL` to the address of your Ollama server.
+- Subscribes to `/inmoov/vision_query` (plain text or JSON `{call_id, question}`).
+- Sends the latest frame to Ollama (`qwen3-vl:8b-instruct` by default) and publishes
+  the answer on `/inmoov/vision_result` (preserving `call_id` if provided).
 """
 
 import base64
+import json
 import threading
 import cv2
 import requests
@@ -21,51 +21,107 @@ from geometry_msgs.msg import Point
 from cv_bridge import CvBridge
 from ultralytics import YOLO
 
-# Adjust this to point to the Ollama VLM instance on VM1
-VM1_OLLAMA_URL = "http://<VM1_IP>:11434/v1/chat/completions"
+
+def decode_query_message(raw: str) -> tuple[str | None, str]:
+    """Decode a `/inmoov/vision_query` payload.
+
+    Accepts either a plain text question or a JSON object with `question` and
+    optional `call_id`.
+    """
+    text = (raw or "").strip()
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict):
+                call_id = payload.get("call_id")
+                question = str(payload.get("question", "")).strip()
+                return (str(call_id) if call_id else None, question)
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return (None, text)
+
+
+def encode_result_message(answer: str, call_id: str | None = None) -> str:
+    """Encode a `/inmoov/vision_result` payload.
+
+    Returns JSON `{"call_id": ..., "result": ...}` when `call_id` is set,
+    otherwise returns plain text for manual/CLI consumers.
+    """
+    if call_id:
+        return json.dumps({"call_id": call_id, "result": answer})
+    return answer
+
 
 class InMoovPerceptionNode(Node):
     def __init__(self):
-        super().__init__('inmoov_perception_node')
+        super().__init__("inmoov_perception_node")
+
+        # Parameters
+        self.declare_parameter("ollama_url", "http://10.0.0.202:11434/v1/chat/completions")
+        self.declare_parameter("vlm_model", "qwen3-vl:8b-instruct")
+        self.declare_parameter("target_class", "person")
+        self.declare_parameter("yolo_model", "yolo11n.pt")
+        self.declare_parameter("yolo_imgsz", 416)
+        self.declare_parameter("yolo_confidence", 0.45)
+        self.declare_parameter("tracking_rate_hz", 16.0)
+        self.declare_parameter("vlm_timeout_s", 15.0)
+        self.declare_parameter("vlm_max_tokens", 80)
+
+        self.ollama_url = self.get_parameter("ollama_url").get_parameter_value().string_value
+        self.vlm_model = self.get_parameter("vlm_model").get_parameter_value().string_value
+        self.target_class = self.get_parameter("target_class").get_parameter_value().string_value.strip().lower()
+        yolo_model = self.get_parameter("yolo_model").get_parameter_value().string_value
+        self.yolo_imgsz = self.get_parameter("yolo_imgsz").get_parameter_value().integer_value
+        self.yolo_confidence = self.get_parameter("yolo_confidence").get_parameter_value().double_value
+        tracking_rate_hz = max(1.0, self.get_parameter("tracking_rate_hz").get_parameter_value().double_value)
+        self.vlm_timeout_s = self.get_parameter("vlm_timeout_s").get_parameter_value().double_value
+        self.vlm_max_tokens = self.get_parameter("vlm_max_tokens").get_parameter_value().integer_value
+
         self.bridge = CvBridge()
         self.latest_bgr = None
         self.frame_lock = threading.Lock()
-        self.target_class = "person"
 
-        # Load YOLO11n model (CPU)
-        self.detector = YOLO("yolo11n.pt")
+        # Load YOLO model (CPU)
+        self.detector = YOLO(yolo_model)
 
         # Subscriptions
-        self.create_subscription(Image, '/camera/image_raw', self.image_cb, 10)
-        self.create_subscription(String, '/inmoov/vision_query', self.query_cb, 10)
-        self.create_subscription(String, '/inmoov/track_class', self.track_class_cb, 10)
+        self.create_subscription(Image, "/camera/image_raw", self.image_cb, 10)
+        self.create_subscription(String, "/inmoov/vision_query", self.query_cb, 10)
+        self.create_subscription(String, "/inmoov/track_class", self.track_class_cb, 10)
 
         # Publishers
-        self.target_pub = self.create_publisher(Point, '/inmoov/head_target', 10)
-        self.result_pub = self.create_publisher(String, '/inmoov/vision_result', 10)
+        self.target_pub = self.create_publisher(Point, "/inmoov/head_target", 10)
+        self.result_pub = self.create_publisher(String, "/inmoov/vision_result", 10)
 
-        # Run tracking at ~16 Hz
-        self.create_timer(0.06, self.tracking_loop)
+        self.create_timer(1.0 / tracking_rate_hz, self.tracking_loop)
+        self.get_logger().info(
+            f"Perception ready: model={self.vlm_model}, ollama_url={self.ollama_url}, "
+            f"target_class={self.target_class}"
+        )
 
-    # ---------------------------------------------------------------------
+    # ------------------------------------------------------------------ #
     # Callbacks
-    # ---------------------------------------------------------------------
+    # ------------------------------------------------------------------ #
     def image_cb(self, msg: Image):
-        bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        bgr = self.bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
         with self.frame_lock:
             self.latest_bgr = bgr
 
     def track_class_cb(self, msg: String):
-        self.target_class = msg.data.strip().lower()
-        self.get_logger().info(f"Tracking target switched to: {self.target_class}")
+        new_class = msg.data.strip().lower()
+        if new_class:
+            self.target_class = new_class
+            self.get_logger().info(f"Tracking target switched to: {self.target_class}")
 
     def query_cb(self, msg: String):
-        # Run the VLM query in a background thread so we don't block the ROS spinner
-        threading.Thread(target=self._run_vlm, args=(msg.data,), daemon=True).start()
+        call_id, question = decode_query_message(msg.data)
+        threading.Thread(
+            target=self._run_vlm, args=(question, call_id), daemon=True
+        ).start()
 
-    # ---------------------------------------------------------------------
-    # Tracking loop (runs at ~16 Hz)
-    # ---------------------------------------------------------------------
+    # ------------------------------------------------------------------ #
+    # Tracking loop
+    # ------------------------------------------------------------------ #
     def tracking_loop(self):
         with self.frame_lock:
             if self.latest_bgr is None:
@@ -73,7 +129,9 @@ class InMoovPerceptionNode(Node):
             frame = self.latest_bgr.copy()
 
         h, w, _ = frame.shape
-        results = self.detector.predict(frame, imgsz=416, device="cpu", verbose=False)
+        results = self.detector.predict(
+            frame, imgsz=self.yolo_imgsz, device="cpu", verbose=False
+        )
 
         best_box = None
         best_area = 0.0
@@ -81,7 +139,7 @@ class InMoovPerceptionNode(Node):
             for box in r.boxes:
                 cls_name = self.detector.names[int(box.cls)].lower()
                 conf = float(box.conf)
-                if cls_name == self.target_class and conf > 0.45:
+                if cls_name == self.target_class and conf > self.yolo_confidence:
                     x1, y1, x2, y2 = box.xyxy[0].tolist()
                     area = (x2 - x1) * (y2 - y1)
                     if area > best_area:
@@ -93,64 +151,78 @@ class InMoovPerceptionNode(Node):
             cx = ((x1 + x2) / 2.0) / w
             cy = ((y1 + y2) / 2.0) / h
             pt = Point()
-            pt.x = (cx - 0.5) * 2.0        # Normalized yaw [-1, 1]
-            pt.y = (cy - 0.5) * 2.0        # Normalized pitch [-1, 1]
-            pt.z = best_area / (w * h)     # Normalized area (proximity)
+            pt.x = (cx - 0.5) * 2.0     # Normalized yaw [-1, 1]
+            pt.y = (cy - 0.5) * 2.0     # Normalized pitch [-1, 1]
+            pt.z = best_area / (w * h)  # Normalized area (proximity)
             self.target_pub.publish(pt)
 
-    # ---------------------------------------------------------------------
+    # ------------------------------------------------------------------ #
     # VLM query handling
-    # ---------------------------------------------------------------------
-    def _run_vlm(self, prompt: str):
-        # Guard against empty queries – the VLM needs non‑empty text.
-        if not prompt or not prompt.strip():
-            self._publish_result("Please ask a visual question.")
+    # ------------------------------------------------------------------ #
+    def _run_vlm(self, prompt: str, call_id: str | None = None):
+        if not prompt:
+            self._publish_result("Please ask a visual question.", call_id)
             return
+
         with self.frame_lock:
             if self.latest_bgr is None:
-                self._publish_result("My camera feed is currently offline.")
+                self._publish_result("My camera feed is currently offline.", call_id)
                 return
             frame = cv2.resize(self.latest_bgr, (640, 480))
 
-        _, buf = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        b64_img = base64.b64encode(buf).decode('utf-8')
+        _, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        b64_img = base64.b64encode(buf).decode("utf-8")
 
         payload = {
-            "model": "qwen2.5vl:7b",
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"Answer concisely in one natural spoken sentence: {prompt}"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}}
-                ]
-            }],
+            "model": self.vlm_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Answer concisely in one natural spoken sentence: {prompt}",
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                        },
+                    ],
+                }
+            ],
             "stream": False,
-            "options": {"num_predict": 80, "temperature": 0.2}
+            "max_tokens": self.vlm_max_tokens,
+            "temperature": 0.2,
         }
         try:
-            r = requests.post(VM1_OLLAMA_URL, json=payload, timeout=15)
+            r = requests.post(self.ollama_url, json=payload, timeout=self.vlm_timeout_s)
             r.raise_for_status()
             msg = r.json()["choices"][0]["message"]
-            answer = msg.get("content", "").strip()
-            # If the model returns a tool call without textual content, acknowledge it.
-            if not answer and "tool_calls" in msg:
-                answer = "[tool call received]"
+            answer = (msg.get("content") or "").strip()
             if not answer:
                 answer = "I could not generate a response."
         except Exception as e:
             self.get_logger().error(f"Ollama VLM error: {e}")
             answer = "I had trouble processing what I see."
-        self._publish_result(answer)
+        self._publish_result(answer, call_id)
 
-    def _publish_result(self, text: str):
+    def _publish_result(self, text: str, call_id: str | None = None):
         msg = String()
-        msg.data = text
+        msg.data = encode_result_message(text, call_id)
         self.result_pub.publish(msg)
+
 
 def main(args=None):
     rclpy.init(args=args)
-    rclpy.spin(InMoovPerceptionNode())
-    rclpy.shutdown()
+    node = InMoovPerceptionNode()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

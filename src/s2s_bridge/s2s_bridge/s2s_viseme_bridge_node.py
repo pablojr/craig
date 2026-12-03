@@ -10,14 +10,21 @@ in both directions.
 
 Topics published
 ----------------
-/jaw            std_msgs/Float64   – jaw position in radians (from visemes)
-/robot/action   std_msgs/String    – JSON gesture command, e.g.
-                                     {"action": "wave_right"}
+/jaw                std_msgs/Float64 – jaw position in radians (from visemes)
+/robot/action       std_msgs/String  – JSON gesture command, e.g.
+                                       {"action": "wave_right"}
+/inmoov/vision_query std_msgs/String – visual question for perception node
+/inmoov/track_class  std_msgs/String – COCO class name for head tracking
+
+Topics subscribed
+-----------------
+/inmoov/vision_result std_msgs/String – VLM answer fed back to S2S session
 """
 
 import asyncio
 import json
 import threading
+from collections import deque
 from contextlib import suppress
 from urllib.parse import urlsplit, urlunsplit
 
@@ -41,6 +48,15 @@ except ImportError:
 from websockets.exceptions import ConnectionClosed
 
 from .gesture_classifier import classify_with_confidence
+from .vision_tools import (
+    INMOOV_VISION_INSTRUCTIONS,
+    ToolCall,
+    build_function_call_output_events,
+    build_session_update_event,
+    decode_vision_result,
+    encode_vision_query,
+    extract_tool_calls,
+)
 
 
 class SpeechToSpeechVisemeBridge(Node):
@@ -48,10 +64,15 @@ class SpeechToSpeechVisemeBridge(Node):
         super().__init__("s2s_viseme_bridge_node")
 
         # ------------------------------------------------------------------ #
-        # Publishers
+        # Publishers & Subscribers
         # ------------------------------------------------------------------ #
         self.jaw_pub = self.create_publisher(Float64, "/jaw", 10)
         self.action_pub = self.create_publisher(String, "/robot/action", 10)
+        self.vision_query_pub = self.create_publisher(String, "/inmoov/vision_query", 10)
+        self.track_class_pub = self.create_publisher(String, "/inmoov/track_class", 10)
+        self.vision_result_sub = self.create_subscription(
+            String, "/inmoov/vision_result", self._on_vision_result, 10
+        )
 
         # ------------------------------------------------------------------ #
         # Parameters
@@ -72,6 +93,11 @@ class SpeechToSpeechVisemeBridge(Node):
         self.declare_parameter("gesture_suppress_neutral", True)  # don't publish "neutral"
         self.declare_parameter("gesture_min_text_length", 10)     # chars before classifying
 
+        # Vision tool-calling parameters
+        self.declare_parameter("tools_enabled", True)
+        self.declare_parameter("inject_session_tools", True)
+        self.declare_parameter("inject_vision_instructions", False)
+
         self.server_url = self.get_parameter("server_url").get_parameter_value().string_value
         self.listen_host = self.get_parameter("listen_host").get_parameter_value().string_value
         self.listen_port = self.get_parameter("listen_port").get_parameter_value().integer_value
@@ -85,6 +111,9 @@ class SpeechToSpeechVisemeBridge(Node):
         self._gesture_enabled = self.get_parameter("gesture_enabled").get_parameter_value().bool_value
         self._gesture_suppress_neutral = self.get_parameter("gesture_suppress_neutral").get_parameter_value().bool_value
         self._gesture_min_text_length = self.get_parameter("gesture_min_text_length").get_parameter_value().integer_value
+        self._tools_enabled = self.get_parameter("tools_enabled").get_parameter_value().bool_value
+        self._inject_session_tools = self.get_parameter("inject_session_tools").get_parameter_value().bool_value
+        self._inject_vision_instructions = self.get_parameter("inject_vision_instructions").get_parameter_value().bool_value
 
         # ------------------------------------------------------------------ #
         # Microsoft Viseme ID → normalised jaw openness (0..1)
@@ -102,7 +131,9 @@ class SpeechToSpeechVisemeBridge(Node):
         self._loop = None
         self._stop_event = None
         self._server = None
+        self._upstream_ws = None
         self._stopping = threading.Event()
+        self._handled_call_ids: deque[str] = deque(maxlen=64)
 
         # Viseme jaw timeline
         self._state_lock = threading.Lock()
@@ -134,6 +165,10 @@ class SpeechToSpeechVisemeBridge(Node):
         self.get_logger().info(
             f"Gesture triggering: enabled={self._gesture_enabled}, "
             f"suppress_neutral={self._gesture_suppress_neutral}"
+        )
+        self.get_logger().info(
+            f"Vision tools: enabled={self._tools_enabled}, "
+            f"inject_session_tools={self._inject_session_tools}"
         )
 
         self.bridge_thread = threading.Thread(
@@ -236,6 +271,7 @@ class SpeechToSpeechVisemeBridge(Node):
                 ping_interval=20,
                 ping_timeout=20,
             )
+            self._upstream_ws = upstream_ws
             self.get_logger().info("Connected to upstream S2S server")
 
             client_to_server = asyncio.create_task(
@@ -258,6 +294,7 @@ class SpeechToSpeechVisemeBridge(Node):
         except Exception as exc:
             self.get_logger().error(f"Proxy connection error: {exc}")
         finally:
+            self._upstream_ws = None
             self._reset_timeline_state()
             self._reset_transcript_state()
             self.publish_jaw(self.jaw_min, force=True)
@@ -313,6 +350,21 @@ class SpeechToSpeechVisemeBridge(Node):
             if delta:
                 self._accumulate_transcript(response_id, delta)
             return False
+
+        # --- Session created: register vision tools upstream -------------
+        if event_type == "session.created" and self._tools_enabled and self._inject_session_tools:
+            instructions = INMOOV_VISION_INSTRUCTIONS if self._inject_vision_instructions else None
+            self._send_upstream_event(build_session_update_event(instructions=instructions))
+            self.get_logger().info("Injected InMoov vision tools into S2S session")
+            return False
+
+        # --- Tool calls (Realtime function calling) -----------------------
+        if self._tools_enabled and event_type in (
+            "response.function_call_arguments.done",
+            "response.done",
+        ):
+            for call in extract_tool_calls(data):
+                self._dispatch_tool_call(call)
 
         # --- Response complete: classify and fire gesture ------------------
         if event_type == "response.done":
@@ -429,6 +481,67 @@ class SpeechToSpeechVisemeBridge(Node):
         msg.data = json.dumps({"action": gesture})
         self.action_pub.publish(msg)
         self.get_logger().debug(f"Published /robot/action: {msg.data}")
+
+    # ======================================================================
+    # Vision tool-call routing
+    # ======================================================================
+
+    def _send_upstream_event(self, payload: dict) -> None:
+        loop = self._loop
+        ws = self._upstream_ws
+        if loop is None or ws is None:
+            self.get_logger().warning("Cannot send upstream event: S2S WebSocket not connected")
+            return
+        raw = json.dumps(payload)
+
+        async def _send():
+            if self._upstream_ws is ws:
+                await ws.send(raw)
+
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(_send()))
+
+    def _dispatch_tool_call(self, call: ToolCall) -> None:
+        if call.call_id in self._handled_call_ids:
+            return
+        self._handled_call_ids.append(call.call_id)
+
+        if call.name == "inspect_surroundings":
+            question = str(call.arguments.get("question", "What do you see?")).strip()
+            msg = String()
+            msg.data = encode_vision_query(question, call.call_id)
+            self.vision_query_pub.publish(msg)
+            self.get_logger().info(
+                f"[tool] inspect_surroundings(call_id={call.call_id}, question={question!r})"
+            )
+            return
+
+        if call.name == "track_target":
+            coco_class = str(call.arguments.get("coco_class", "person")).strip().lower()
+            if coco_class:
+                msg = String()
+                msg.data = coco_class
+                self.track_class_pub.publish(msg)
+                self.get_logger().info(
+                    f"[tool] track_target(call_id={call.call_id}, coco_class={coco_class!r})"
+                )
+                for ev in build_function_call_output_events(
+                    call.call_id, f"Now tracking {coco_class}."
+                ):
+                    self._send_upstream_event(ev)
+            return
+
+        self.get_logger().warning(f"[tool] Unknown tool call '{call.name}' (call_id={call.call_id})")
+
+    def _on_vision_result(self, msg: String) -> None:
+        if not self._tools_enabled:
+            return
+        call_id, result_text = decode_vision_result(msg.data)
+        if not call_id or not result_text:
+            return
+        self.get_logger().info(f"[tool] Returning vision_result for call_id={call_id}")
+        for ev in build_function_call_output_events(call_id, result_text):
+            self._send_upstream_event(ev)
 
     # ======================================================================
     # Viseme jaw timeline (unchanged from original)

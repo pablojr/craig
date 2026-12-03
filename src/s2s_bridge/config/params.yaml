@@ -18,3 +18,8 @@ s2s_viseme_bridge:
     gesture_suppress_neutral: true
     # Minimum transcript characters before classifying (reduces spurious triggers)
     gesture_min_text_length: 10
+
+    # Vision tool calling (OpenAI Realtime function_call events)
+    tools_enabled: true
+    inject_session_tools: true
+    inject_vision_instructions: false
