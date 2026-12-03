@@ -1,25 +1,29 @@
 """InMoov perception node.
 
 - Subscribes to the webcam image (`/camera/image_raw`).
-- Runs YOLO11n on CPU to track a target class.
-- Publishes a normalized target pose on `/inmoov/head_target` (geometry_msgs/Point).
+- Optionally runs CPU-only YOLO ONNX tracking via OpenCV DNN (`cv2.dnn`) and
+  publishes normalized target coordinates on `/inmoov/head_target`.
 - Subscribes to `/inmoov/vision_query` (plain text or JSON `{call_id, question}`).
-- Sends the latest frame to Ollama (`qwen3-vl:8b-instruct` by default) and publishes
-  the answer on `/inmoov/vision_result` (preserving `call_id` if provided).
+- Sends the latest frame to Ollama (`qwen3-vl:8b-instruct` by default) using stdlib
+  HTTP and publishes the answer on `/inmoov/vision_result`.
 """
 
 import base64
 import json
+import os
 import threading
+import urllib.error
+import urllib.request
+
 import cv2
-import requests
 import rclpy
+from cv_bridge import CvBridge
+from geometry_msgs.msg import Point
 from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
-from geometry_msgs.msg import Point
-from cv_bridge import CvBridge
-from ultralytics import YOLO
+
+from .onnx_tracker import OnnxYoloTracker
 
 
 def decode_query_message(raw: str) -> tuple[str | None, str]:
@@ -42,11 +46,7 @@ def decode_query_message(raw: str) -> tuple[str | None, str]:
 
 
 def encode_result_message(answer: str, call_id: str | None = None) -> str:
-    """Encode a `/inmoov/vision_result` payload.
-
-    Returns JSON `{"call_id": ..., "result": ...}` when `call_id` is set,
-    otherwise returns plain text for manual/CLI consumers.
-    """
+    """Encode a `/inmoov/vision_result` payload."""
     if call_id:
         return json.dumps({"call_id": call_id, "result": answer})
     return answer
@@ -60,7 +60,7 @@ class InMoovPerceptionNode(Node):
         self.declare_parameter("ollama_url", "http://10.0.0.202:11434/v1/chat/completions")
         self.declare_parameter("vlm_model", "qwen3-vl:8b-instruct")
         self.declare_parameter("target_class", "person")
-        self.declare_parameter("yolo_model", "yolo11n.pt")
+        self.declare_parameter("yolo_onnx_path", "")
         self.declare_parameter("yolo_imgsz", 416)
         self.declare_parameter("yolo_confidence", 0.45)
         self.declare_parameter("tracking_rate_hz", 16.0)
@@ -70,9 +70,9 @@ class InMoovPerceptionNode(Node):
         self.ollama_url = self.get_parameter("ollama_url").get_parameter_value().string_value
         self.vlm_model = self.get_parameter("vlm_model").get_parameter_value().string_value
         self.target_class = self.get_parameter("target_class").get_parameter_value().string_value.strip().lower()
-        yolo_model = self.get_parameter("yolo_model").get_parameter_value().string_value
-        self.yolo_imgsz = self.get_parameter("yolo_imgsz").get_parameter_value().integer_value
-        self.yolo_confidence = self.get_parameter("yolo_confidence").get_parameter_value().double_value
+        onnx_path = self.get_parameter("yolo_onnx_path").get_parameter_value().string_value.strip()
+        yolo_imgsz = self.get_parameter("yolo_imgsz").get_parameter_value().integer_value
+        yolo_confidence = self.get_parameter("yolo_confidence").get_parameter_value().double_value
         tracking_rate_hz = max(1.0, self.get_parameter("tracking_rate_hz").get_parameter_value().double_value)
         self.vlm_timeout_s = self.get_parameter("vlm_timeout_s").get_parameter_value().double_value
         self.vlm_max_tokens = self.get_parameter("vlm_max_tokens").get_parameter_value().integer_value
@@ -81,8 +81,20 @@ class InMoovPerceptionNode(Node):
         self.latest_bgr = None
         self.frame_lock = threading.Lock()
 
-        # Load YOLO model (CPU)
-        self.detector = YOLO(yolo_model)
+        # Optional OpenCV DNN ONNX tracker (zero PyTorch/CUDA dependency)
+        self.tracker = None
+        if onnx_path and os.path.isfile(onnx_path):
+            self.tracker = OnnxYoloTracker(
+                onnx_path=onnx_path,
+                imgsz=yolo_imgsz,
+                conf_threshold=yolo_confidence,
+            )
+            self.get_logger().info(f"Loaded OpenCV DNN ONNX tracker: {onnx_path}")
+        else:
+            self.get_logger().warning(
+                "Head tracking disabled (set `yolo_onnx_path` to a valid .onnx file to enable). "
+                "VLM /inmoov/vision_query remains active."
+            )
 
         # Subscriptions
         self.create_subscription(Image, "/camera/image_raw", self.image_cb, 10)
@@ -93,7 +105,9 @@ class InMoovPerceptionNode(Node):
         self.target_pub = self.create_publisher(Point, "/inmoov/head_target", 10)
         self.result_pub = self.create_publisher(String, "/inmoov/vision_result", 10)
 
-        self.create_timer(1.0 / tracking_rate_hz, self.tracking_loop)
+        if self.tracker is not None:
+            self.create_timer(1.0 / tracking_rate_hz, self.tracking_loop)
+
         self.get_logger().info(
             f"Perception ready: model={self.vlm_model}, ollama_url={self.ollama_url}, "
             f"target_class={self.target_class}"
@@ -120,44 +134,24 @@ class InMoovPerceptionNode(Node):
         ).start()
 
     # ------------------------------------------------------------------ #
-    # Tracking loop
+    # Tracking loop (OpenCV DNN ONNX)
     # ------------------------------------------------------------------ #
     def tracking_loop(self):
+        if self.tracker is None:
+            return
         with self.frame_lock:
             if self.latest_bgr is None:
                 return
             frame = self.latest_bgr.copy()
 
-        h, w, _ = frame.shape
-        results = self.detector.predict(
-            frame, imgsz=self.yolo_imgsz, device="cpu", verbose=False
-        )
-
-        best_box = None
-        best_area = 0.0
-        for r in results:
-            for box in r.boxes:
-                cls_name = self.detector.names[int(box.cls)].lower()
-                conf = float(box.conf)
-                if cls_name == self.target_class and conf > self.yolo_confidence:
-                    x1, y1, x2, y2 = box.xyxy[0].tolist()
-                    area = (x2 - x1) * (y2 - y1)
-                    if area > best_area:
-                        best_area = area
-                        best_box = (x1, y1, x2, y2)
-
-        if best_box is not None:
-            x1, y1, x2, y2 = best_box
-            cx = ((x1 + x2) / 2.0) / w
-            cy = ((y1 + y2) / 2.0) / h
+        detection = self.tracker.detect_target(frame, self.target_class)
+        if detection is not None:
             pt = Point()
-            pt.x = (cx - 0.5) * 2.0     # Normalized yaw [-1, 1]
-            pt.y = (cy - 0.5) * 2.0     # Normalized pitch [-1, 1]
-            pt.z = best_area / (w * h)  # Normalized area (proximity)
+            pt.x, pt.y, pt.z = detection
             self.target_pub.publish(pt)
 
     # ------------------------------------------------------------------ #
-    # VLM query handling
+    # VLM query handling (stdlib HTTP)
     # ------------------------------------------------------------------ #
     def _run_vlm(self, prompt: str, call_id: str | None = None):
         if not prompt:
@@ -195,9 +189,15 @@ class InMoovPerceptionNode(Node):
             "temperature": 0.2,
         }
         try:
-            r = requests.post(self.ollama_url, json=payload, timeout=self.vlm_timeout_s)
-            r.raise_for_status()
-            msg = r.json()["choices"][0]["message"]
+            req = urllib.request.Request(
+                self.ollama_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=self.vlm_timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            msg = data["choices"][0]["message"]
             answer = (msg.get("content") or "").strip()
             if not answer:
                 answer = "I could not generate a response."

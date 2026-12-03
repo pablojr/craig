@@ -1,0 +1,2 @@
+# All runtime dependencies (python3-opencv, python3-numpy, stdlib urllib)
+# are provided by ROS 2 Jazzy + ros-jazzy-cv-bridge; no extra pip packages required.

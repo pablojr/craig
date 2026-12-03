@@ -20,6 +20,11 @@ def generate_launch_description():
         default_value="person",
         description="Initial COCO class for YOLO head tracking",
     )
+    yolo_onnx_path_arg = DeclareLaunchArgument(
+        "yolo_onnx_path",
+        default_value="",
+        description="Optional path to YOLO .onnx model for OpenCV DNN head tracking",
+    )
 
     camera_node = Node(
         package="v4l2_camera",
@@ -44,6 +49,7 @@ def generate_launch_description():
                 "ollama_url": LaunchConfiguration("ollama_url"),
                 "vlm_model": LaunchConfiguration("vlm_model"),
                 "target_class": LaunchConfiguration("target_class"),
+                "yolo_onnx_path": LaunchConfiguration("yolo_onnx_path"),
             }
         ],
     )
@@ -53,6 +59,7 @@ def generate_launch_description():
             ollama_url_arg,
             vlm_model_arg,
             target_class_arg,
+            yolo_onnx_path_arg,
             camera_node,
             perception_node,
         ]
