@@ -33,7 +33,7 @@ def generate_launch_description():
         output="screen",
         parameters=[
             {"video_device": "/dev/video0"},
-            {"pixel_format": "MJPG"},
+            {"pixel_format": "YUYV"},
             {"image_size": [640, 480]},
             {"time_per_frame": [1, 30]},
         ],
