@@ -69,6 +69,7 @@ def build_session_update_event(
 ) -> dict:
     """Build a Realtime API `session.update` event."""
     session: dict = {
+        "type": "realtime",
         "tools": tools if tools is not None else INMOOV_TOOLS,
         "tool_choice": "auto",
     }

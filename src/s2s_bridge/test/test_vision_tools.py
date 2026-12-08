@@ -21,6 +21,7 @@ class TestSessionUpdate:
     def test_default_tools_injected(self):
         ev = build_session_update_event()
         assert ev["type"] == "session.update"
+        assert ev["session"]["type"] == "realtime"
         assert ev["session"]["tool_choice"] == "auto"
         names = [t["name"] for t in ev["session"]["tools"]]
         assert names == ["inspect_surroundings", "track_target"]

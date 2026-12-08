@@ -95,8 +95,8 @@ class SpeechToSpeechVisemeBridge(Node):
 
         # Vision tool-calling parameters
         self.declare_parameter("tools_enabled", True)
-        self.declare_parameter("inject_session_tools", False)
-        self.declare_parameter("inject_vision_instructions", False)
+        self.declare_parameter("inject_session_tools", True)
+        self.declare_parameter("inject_vision_instructions", True)
 
         self.server_url = self.get_parameter("server_url").get_parameter_value().string_value
         self.listen_host = self.get_parameter("listen_host").get_parameter_value().string_value
