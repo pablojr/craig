@@ -42,9 +42,9 @@ Visualization Manager:
       Max Value: 1
       Median window: 5
       Min Value: 0
-      Normalize Range: true
+      Normalize Range: false
       Topic:
-        Depth: 5
+        Depth: 1
         Durability Policy: Volatile
         History Policy: Keep Last
         Reliability Policy: Best Effort

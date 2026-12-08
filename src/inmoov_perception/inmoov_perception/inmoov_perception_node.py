@@ -20,6 +20,7 @@ import rclpy
 from cv_bridge import CvBridge
 from geometry_msgs.msg import Point
 from rclpy.node import Node
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 
@@ -96,8 +97,13 @@ class InMoovPerceptionNode(Node):
                 "VLM /inmoov/vision_query remains active."
             )
 
-        # Subscriptions
-        self.create_subscription(Image, "/camera/image_raw", self.image_cb, 10)
+        # Subscriptions (keep only newest frame, best-effort, to avoid lag)
+        camera_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self.create_subscription(Image, "/camera/image_raw", self.image_cb, camera_qos)
         self.create_subscription(String, "/inmoov/vision_query", self.query_cb, 10)
         self.create_subscription(String, "/inmoov/track_class", self.track_class_cb, 10)
 

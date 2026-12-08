@@ -35,7 +35,7 @@ def generate_launch_description():
             {"video_device": "/dev/video0"},
             {"pixel_format": "YUYV"},
             {"image_size": [640, 480]},
-            {"time_per_frame": [1, 30]},
+            {"time_per_frame": [1, 15]},
         ],
         remappings=[("image_raw", "/camera/image_raw")],
     )
