@@ -363,8 +363,12 @@ class SpeechToSpeechVisemeBridge(Node):
             "response.function_call_arguments.done",
             "response.done",
         ):
+            handled_locally = False
             for call in extract_tool_calls(data):
-                self._dispatch_tool_call(call)
+                if self._dispatch_tool_call(call):
+                    handled_locally = True
+            if event_type == "response.function_call_arguments.done" and handled_locally:
+                return True  # consume so the talk client does not try to run it
 
         # --- Response complete: classify and fire gesture ------------------
         if event_type == "response.done":
@@ -501,9 +505,10 @@ class SpeechToSpeechVisemeBridge(Node):
         with suppress(RuntimeError):
             loop.call_soon_threadsafe(lambda: asyncio.create_task(_send()))
 
-    def _dispatch_tool_call(self, call: ToolCall) -> None:
+    def _dispatch_tool_call(self, call: ToolCall) -> bool:
+        is_bridge_tool = call.name in ("inspect_surroundings", "track_target")
         if call.call_id in self._handled_call_ids:
-            return
+            return is_bridge_tool
         self._handled_call_ids.append(call.call_id)
 
         if call.name == "inspect_surroundings":
@@ -514,7 +519,7 @@ class SpeechToSpeechVisemeBridge(Node):
             self.get_logger().info(
                 f"[tool] inspect_surroundings(call_id={call.call_id}, question={question!r})"
             )
-            return
+            return True
 
         if call.name == "track_target":
             coco_class = str(call.arguments.get("coco_class", "person")).strip().lower()
@@ -529,9 +534,10 @@ class SpeechToSpeechVisemeBridge(Node):
                     call.call_id, f"Now tracking {coco_class}."
                 ):
                     self._send_upstream_event(ev)
-            return
+            return True
 
         self.get_logger().warning(f"[tool] Unknown tool call '{call.name}' (call_id={call.call_id})")
+        return False
 
     def _on_vision_result(self, msg: String) -> None:
         if not self._tools_enabled:
