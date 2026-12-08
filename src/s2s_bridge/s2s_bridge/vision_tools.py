@@ -63,6 +63,45 @@ class ToolCall:
     arguments: dict
 
 
+BRIDGE_TOOL_NAMES: frozenset[str] = frozenset({"inspect_surroundings", "track_target"})
+
+
+def is_bridge_tool_item_event(data: dict) -> bool:
+    """Return True if a `response.output_item.*` event carries a bridge-owned tool call."""
+    item = data.get("item")
+    return (
+        isinstance(item, dict)
+        and item.get("type") == "function_call"
+        and (item.get("name") or "").strip() in BRIDGE_TOOL_NAMES
+    )
+
+
+def strip_bridge_tool_calls_from_response_done(data: dict) -> dict | None:
+    """Return a shallow copy of `response.done` without bridge-owned `function_call` items, or None if unchanged."""
+    resp = data.get("response")
+    if not isinstance(resp, dict):
+        return None
+    outputs = resp.get("output")
+    if not isinstance(outputs, list):
+        return None
+    filtered = [
+        item
+        for item in outputs
+        if not (
+            isinstance(item, dict)
+            and item.get("type") == "function_call"
+            and (item.get("name") or "").strip() in BRIDGE_TOOL_NAMES
+        )
+    ]
+    if len(filtered) == len(outputs):
+        return None
+    new_data = dict(data)
+    new_resp = dict(resp)
+    new_resp["output"] = filtered
+    new_data["response"] = new_resp
+    return new_data
+
+
 def build_session_update_event(
     tools: list[dict] | None = None,
     instructions: str | None = None,

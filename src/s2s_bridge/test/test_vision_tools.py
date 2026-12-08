@@ -14,6 +14,8 @@ from s2s_bridge.vision_tools import (
     decode_vision_result,
     encode_vision_query,
     extract_tool_calls,
+    is_bridge_tool_item_event,
+    strip_bridge_tool_calls_from_response_done,
 )
 
 
@@ -99,6 +101,36 @@ class TestRoundTripPayloads:
         encoded = encode_vision_query("Who is there?", call_id="call_abc")
         parsed = json.loads(encoded)
         assert parsed == {"call_id": "call_abc", "question": "Who is there?"}
+
+
+class TestBridgeToolFiltering:
+    def test_is_bridge_tool_item_event(self):
+        assert is_bridge_tool_item_event(
+            {"type": "response.output_item.done", "item": {"type": "function_call", "name": "inspect_surroundings"}}
+        )
+        assert not is_bridge_tool_item_event(
+            {"type": "response.output_item.done", "item": {"type": "function_call", "name": "other_tool"}}
+        )
+        assert not is_bridge_tool_item_event(
+            {"type": "response.output_item.done", "item": {"type": "message", "role": "assistant"}}
+        )
+
+    def test_strip_bridge_tool_calls_from_response_done(self):
+        event = {
+            "type": "response.done",
+            "response": {
+                "id": "resp_1",
+                "output": [
+                    {"type": "message", "content": []},
+                    {"type": "function_call", "name": "inspect_surroundings", "call_id": "c1"},
+                ],
+            },
+        }
+        stripped = strip_bridge_tool_calls_from_response_done(event)
+        assert stripped is not None
+        assert len(stripped["response"]["output"]) == 1
+        assert stripped["response"]["output"][0]["type"] == "message"
+        assert strip_bridge_tool_calls_from_response_done(stripped) is None
 
         cid, res = decode_vision_result(json.dumps({"call_id": "call_abc", "result": "Pablo."}))
         assert cid == "call_abc"

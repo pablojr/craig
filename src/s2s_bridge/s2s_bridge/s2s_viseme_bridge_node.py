@@ -49,6 +49,7 @@ from websockets.exceptions import ConnectionClosed
 
 from .gesture_classifier import classify_with_confidence
 from .vision_tools import (
+    BRIDGE_TOOL_NAMES,
     INMOOV_VISION_INSTRUCTIONS,
     ToolCall,
     build_function_call_output_events,
@@ -56,6 +57,8 @@ from .vision_tools import (
     decode_vision_result,
     encode_vision_query,
     extract_tool_calls,
+    is_bridge_tool_item_event,
+    strip_bridge_tool_calls_from_response_done,
 )
 
 
@@ -134,6 +137,9 @@ class SpeechToSpeechVisemeBridge(Node):
         self._upstream_ws = None
         self._stopping = threading.Event()
         self._handled_call_ids: deque[str] = deque(maxlen=64)
+        self._response_lock = threading.Lock()
+        self._response_in_progress = False
+        self._pending_response_create = False
 
         # Viseme jaw timeline
         self._state_lock = threading.Lock()
@@ -309,8 +315,13 @@ class SpeechToSpeechVisemeBridge(Node):
         async for message in source:
             if inspect_visemes and isinstance(message, str):
                 data = self._parse_event_json(message)
-                if isinstance(data, dict) and self._handle_server_event(data):
-                    continue
+                if isinstance(data, dict):
+                    result = self._handle_server_event(data)
+                    if result is True:
+                        continue
+                    if isinstance(result, str):
+                        await destination.send(result)
+                        continue
             await destination.send(message)
 
     # ======================================================================
@@ -327,13 +338,19 @@ class SpeechToSpeechVisemeBridge(Node):
         except (json.JSONDecodeError, TypeError):
             return None
 
-    def _handle_server_event(self, data: dict) -> bool:
-        """Inspect a server→client event.  Return True to consume (not forward).
+    def _handle_server_event(self, data: dict) -> bool | str:
+        """Inspect a server→client event.
 
-        Returns False for all events so they are always forwarded to the
-        talk client — we only *observe* the stream, never swallow frames.
+        Returns True to consume (not forward), a JSON str to forward a
+        sanitized replacement, or False to forward unchanged.
         """
         event_type = data.get("type", "")
+
+        # --- Response lifecycle tracking ----------------------------------
+        if event_type == "response.created":
+            with self._response_lock:
+                self._response_in_progress = True
+            return False
 
         # --- Viseme events ------------------------------------------------
         if event_type == "speech_to_speech.output_audio.visemes" or "visemes" in data:
@@ -358,6 +375,15 @@ class SpeechToSpeechVisemeBridge(Node):
             self.get_logger().info("Injected InMoov vision tools into S2S session")
             return False
 
+        # --- Bridge-owned tool output items: hide from talk client --------
+        if self._tools_enabled and event_type in (
+            "response.output_item.added",
+            "response.output_item.done",
+        ):
+            if is_bridge_tool_item_event(data):
+                return True
+            return False
+
         # --- Tool calls (Realtime function calling) -----------------------
         if self._tools_enabled and event_type in (
             "response.function_call_arguments.done",
@@ -370,8 +396,15 @@ class SpeechToSpeechVisemeBridge(Node):
             if event_type == "response.function_call_arguments.done" and handled_locally:
                 return True  # consume so the talk client does not try to run it
 
-        # --- Response complete: classify and fire gesture ------------------
+        # --- Response complete: classify gesture & flush deferred response --
         if event_type == "response.done":
+            with self._response_lock:
+                self._response_in_progress = False
+                should_trigger = self._pending_response_create
+                self._pending_response_create = False
+            if should_trigger:
+                self._send_upstream_event({"type": "response.create"})
+
             # Extract full transcript from response.done payload (most reliable)
             transcript = self._extract_transcript_from_done(data)
             response_id = (
@@ -385,6 +418,11 @@ class SpeechToSpeechVisemeBridge(Node):
                     self._transcript_parts = [transcript]
                     self._transcript_response_id = response_id
             self._maybe_fire_gesture(response_id)
+
+            if self._tools_enabled:
+                stripped = strip_bridge_tool_calls_from_response_done(data)
+                if stripped is not None:
+                    return json.dumps(stripped)
             return False
 
         # --- Speech events: reset state -----------------------------------
@@ -393,6 +431,10 @@ class SpeechToSpeechVisemeBridge(Node):
             "input_audio_buffer.speech_started",
             "response.cancelled",
         ):
+            if event_type == "response.cancelled":
+                with self._response_lock:
+                    self._response_in_progress = False
+                    self._pending_response_create = False
             self.get_logger().debug(f"Event {event_type}; resetting jaw & transcript state")
             self._reset_timeline_state()
             self._reset_transcript_state()
@@ -506,7 +548,7 @@ class SpeechToSpeechVisemeBridge(Node):
             loop.call_soon_threadsafe(lambda: asyncio.create_task(_send()))
 
     def _dispatch_tool_call(self, call: ToolCall) -> bool:
-        is_bridge_tool = call.name in ("inspect_surroundings", "track_target")
+        is_bridge_tool = call.name in BRIDGE_TOOL_NAMES
         if call.call_id in self._handled_call_ids:
             return is_bridge_tool
         self._handled_call_ids.append(call.call_id)
@@ -530,14 +572,20 @@ class SpeechToSpeechVisemeBridge(Node):
                 self.get_logger().info(
                     f"[tool] track_target(call_id={call.call_id}, coco_class={coco_class!r})"
                 )
-                for ev in build_function_call_output_events(
-                    call.call_id, f"Now tracking {coco_class}."
-                ):
-                    self._send_upstream_event(ev)
+                self._send_tool_output(call.call_id, f"Now tracking {coco_class}.")
             return True
 
         self.get_logger().warning(f"[tool] Unknown tool call '{call.name}' (call_id={call.call_id})")
         return False
+
+    def _send_tool_output(self, call_id: str, result_text: str) -> None:
+        item_ev, resp_ev = build_function_call_output_events(call_id, result_text)
+        self._send_upstream_event(item_ev)
+        with self._response_lock:
+            if self._response_in_progress:
+                self._pending_response_create = True
+                return
+        self._send_upstream_event(resp_ev)
 
     def _on_vision_result(self, msg: String) -> None:
         if not self._tools_enabled:
@@ -546,8 +594,7 @@ class SpeechToSpeechVisemeBridge(Node):
         if not call_id or not result_text:
             return
         self.get_logger().info(f"[tool] Returning vision_result for call_id={call_id}")
-        for ev in build_function_call_output_events(call_id, result_text):
-            self._send_upstream_event(ev)
+        self._send_tool_output(call_id, result_text)
 
     # ======================================================================
     # Viseme jaw timeline (unchanged from original)
